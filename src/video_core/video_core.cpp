@@ -4,6 +4,7 @@
 
 #include "common/logging/log.h"
 #include "common/settings.h"
+#include "core/frontend/emu_window.h"
 #include "video_core/gpu.h"
 #ifdef ENABLE_OPENGL
 #include "video_core/renderer_opengl/renderer_opengl.h"
@@ -35,7 +36,8 @@ std::unique_ptr<RendererBase> CreateRenderer(Frontend::EmuWindow& emu_window,
     case Settings::GraphicsAPI::Vulkan:
 #if defined(ENABLE_SDL2) && !defined(__APPLE__)
         // TODO: When we migrate to SDL3, refactor so that we don't need to init here.
-        if (SDL_WasInit(SDL_INIT_VIDEO) == 0) {
+        if (emu_window.GetWindowInfo().type != Frontend::WindowSystemType::Headless &&
+            SDL_WasInit(SDL_INIT_VIDEO) == 0) {
             SDL_Init(SDL_INIT_VIDEO);
         }
 #endif // ENABLE_SDL2

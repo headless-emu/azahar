@@ -33,14 +33,26 @@ def main(executable):
                 raise RuntimeError(f"{args}: exit {proc.returncode}, "
                                    f"stdout={proc.stdout!r}, stderr={proc.stderr!r}")
 
-        check(0, "--help", output=b"--frames")
+            return proc.stdout
+
+        help_text = check(0, "--help", output=b"--frames")
+        check(2, "--renderer")
+        check(2, "--renderer", "invalid", game)
         check(2)
         check(2, "--windowed", game)
         check(2, game, game)
         for count in ("0", "-1", "1x", "18446744073709551616"):
             check(2, "--frames", count, game)
         check(1, "--frames", "1", "missing.3dsx")
-        check(0, "--frames", "3", "--unthrottled", game, output=b"Stopped after 3 frames")
+        started = check(0, "--frames", "3", "--unthrottled", game,
+                        output=b"Stopped after 3 frames")
+        default = b"Vulkan" if b"vulkan (default)" in help_text else b"software"
+        if b"Headless emulation started (" + default + b")" not in started:
+            raise RuntimeError("Unexpected default renderer")
+        for name, label in (("vulkan", b"(Vulkan)"), ("software", b"(software)")):
+            if name.encode() in help_text:
+                check(0, "--renderer", name, "--frames", "2", game,
+                      output=label)
         check(0, "--frames", "1", "--", game, output=b"Stopped after 1 frame")
         if not (data / "log" / "azahar_headless_log.txt").is_file():
             raise RuntimeError("No log in the isolated data directory")

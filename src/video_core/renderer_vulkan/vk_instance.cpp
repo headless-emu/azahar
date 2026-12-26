@@ -145,9 +145,10 @@ Instance::Instance(Frontend::EmuWindow& window, u32 physical_device_index)
       debug_callback{CreateDebugCallback(*instance, debug_utils_supported)},
       physical_devices{instance->enumeratePhysicalDevices()} {
     const std::size_t num_physical_devices = static_cast<u16>(physical_devices.size());
-    ASSERT_MSG(physical_device_index < num_physical_devices,
-               "Invalid physical device index {} provided when only {} devices exist",
-               physical_device_index, num_physical_devices);
+    if (physical_device_index >= num_physical_devices) {
+        throw std::runtime_error(fmt::format("Vulkan device {} unavailable ({} found)",
+                                             physical_device_index, num_physical_devices));
+    }
 
     physical_device = physical_devices[physical_device_index];
     available_extensions = GetSupportedExtensions(physical_device);
@@ -159,7 +160,9 @@ Instance::Instance(Frontend::EmuWindow& window, u32 physical_device_index)
             VK_VERSION_MAJOR(properties.apiVersion), VK_VERSION_MINOR(properties.apiVersion)));
     }
 
-    CreateDevice();
+    if (!CreateDevice(window.GetWindowInfo().type != Frontend::WindowSystemType::Headless)) {
+        throw std::runtime_error("Failed to initialize Vulkan device");
+    }
     CreateFormatTable();
     CollectToolingInfo();
     CreateCustomFormatTable();
@@ -394,7 +397,7 @@ void Instance::CreateAttribTable() {
     }
 }
 
-bool Instance::CreateDevice() {
+bool Instance::CreateDevice(bool enable_swapchain) {
     const vk::StructureChain feature_chain = physical_device.getFeatures2<
         vk::PhysicalDeviceFeatures2, vk::PhysicalDevicePortabilitySubsetFeaturesKHR,
         vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
@@ -453,7 +456,9 @@ bool Instance::CreateDevice() {
     const bool is_turnip = driver_id == vk::DriverIdKHR::eMesaTurnip;
     const bool is_intel_windows = driver_id == vk::DriverIdKHR::eIntelProprietaryWindows;
 
-    add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    if (enable_swapchain) {
+        add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    }
     image_format_list = add_extension(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
     create_renderpass2 = add_extension(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
     depth_stencil_resolve = add_extension(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);

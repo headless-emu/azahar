@@ -336,7 +336,7 @@ protected:
     void CreateAttribTable();
 
     /// Creates the logical device opportunistically enabling extensions
-    bool CreateDevice();
+    bool CreateDevice(bool enable_swapchain = true);
 
     /// Creates the VMA allocator handle
     void CreateAllocator();

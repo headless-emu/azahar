@@ -5,6 +5,7 @@
 #include <atomic>
 #include <charconv>
 #include <csignal>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -28,12 +29,20 @@
 #include "core/loader/loader.h"
 #include "network/network.h"
 #include "video_core/gpu.h"
+#include "video_core/renderer_base.h"
 
 namespace {
 
 constexpr std::string_view usage =
     "Usage: azahar --headless [options] <file path>\n"
-    "Run with software rendering, no display and no audio devices.\n"
+    "Run without a display or audio devices.\n"
+#if defined(ENABLE_VULKAN) && defined(ENABLE_SOFTWARE_RENDERER)
+    "  --renderer NAME  vulkan (default) or software\n"
+#elif defined(ENABLE_VULKAN)
+    "  --renderer NAME  vulkan (default)\n"
+#else
+    "  --renderer NAME  software (default)\n"
+#endif
     "  --frames N       Stop after N emulated display frames (default: unlimited)\n"
     "  --unthrottled    Disable the speed limit\n"
     "  --user-dir PATH  Use a separate data directory for saves, NAND and logs\n"
@@ -78,7 +87,6 @@ int Run(const std::string& path, u64 frame_limit) {
 
     // A slow host read should not consume the entire emulated frame budget.
     Settings::values.deterministic_async_operations.SetValue(true);
-    Settings::values.graphics_api.SetValue(Settings::GraphicsAPI::Software);
     Settings::values.output_type.SetValue(AudioCore::SinkType::Null);
     Settings::values.input_type.SetValue(AudioCore::InputType::Null);
     for (const auto& module : Service::service_module_map) {
@@ -91,7 +99,8 @@ int Run(const std::string& path, u64 frame_limit) {
     system.RegisterCoreLoopThreadId();
     system.ApplySettings();
     SCOPE_EXIT({
-        if (system.IsPoweredOn()) {
+        // Renderer initialization can throw after the kernel starts but before power-on.
+        if (system.KernelRunning()) {
             system.Shutdown();
         }
     });
@@ -107,7 +116,13 @@ int Run(const std::string& path, u64 frame_limit) {
     u64 program_id{};
     system.GetAppLoader().ReadProgramId(program_id);
     system.GPU().ApplyPerProgramSettings(program_id);
-    std::cout << "Headless emulation started" << std::endl;
+    auto& renderer = system.GPU().Renderer();
+    const bool vulkan = renderer.GetRendererID() == VideoCore::RendererID::Vulkan;
+    if (vulkan) {
+        renderer.Rasterizer()->LoadDefaultDiskResources(false, nullptr);
+    }
+    std::cout << "Headless emulation started (" << (vulkan ? "Vulkan" : "software") << ")"
+              << std::endl;
     while (!interrupted.test() && (frame_limit == 0 || window.frames < frame_limit)) {
         const auto status = system.RunLoop();
         if (status == Status::ShutdownRequested) {
@@ -143,6 +158,11 @@ int LaunchHeadless(int argc, char* argv[]) {
     const std::vector<std::string> args(argv, argv + argc);
 #endif
 
+#ifdef ENABLE_VULKAN
+    auto graphics_api = Settings::GraphicsAPI::Vulkan;
+#else
+    auto graphics_api = Settings::GraphicsAPI::Software;
+#endif
     u64 frame_limit = 0;
     std::string path;
     std::string user_dir;
@@ -162,6 +182,25 @@ int LaunchHeadless(int argc, char* argv[]) {
         } else if (arg == "-h" || arg == "--help") {
             std::cout << usage;
             return 0;
+        } else if (arg == "--renderer") {
+            if (++i == argc) {
+                std::cerr << "Missing renderer name\n";
+                return 2;
+            }
+#ifdef ENABLE_VULKAN
+            if (args[i] == "vulkan") {
+                graphics_api = Settings::GraphicsAPI::Vulkan;
+                continue;
+            }
+#endif
+#ifdef ENABLE_SOFTWARE_RENDERER
+            if (args[i] == "software") {
+                graphics_api = Settings::GraphicsAPI::Software;
+                continue;
+            }
+#endif
+            std::cerr << "Unsupported headless renderer " << args[i] << '\n' << usage;
+            return 2;
         } else if (arg == "--frames") {
             if (++i == argc) {
                 std::cerr << "Missing frame count\n";
@@ -209,5 +248,11 @@ int LaunchHeadless(int argc, char* argv[]) {
 #ifdef SIGBREAK
     std::signal(SIGBREAK, Interrupt);
 #endif
-    return Run(path, frame_limit);
+    Settings::values.graphics_api.SetValue(graphics_api);
+    try {
+        return Run(path, frame_limit);
+    } catch (const std::exception& error) {
+        std::cerr << "Headless emulation failed: " << error.what() << '\n';
+        return 1;
+    }
 }

@@ -112,7 +112,9 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
     : RendererBase{system, window, secondary_window}, memory{system.Memory()}, pica{pica_},
       instance{window, Settings::values.physical_device.GetValue()}, scheduler{instance},
       renderpass_cache{instance, scheduler},
-      main_present_window{window, instance, scheduler, IsLowRefreshRate()},
+      main_present_window{window, instance, scheduler,
+                          window.GetWindowInfo().type != Frontend::WindowSystemType::Headless &&
+                              IsLowRefreshRate()},
       vertex_buffer{instance, scheduler, vk::BufferUsageFlagBits::eVertexBuffer,
                     VERTEX_BUFFER_SIZE},
       update_queue{instance}, rasterizer{memory,
@@ -1132,11 +1134,18 @@ void RendererVulkan::SwapBuffers() {
     }
 #endif
 
-    const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
-    PrepareRendertarget();
-    RenderScreenshot();
     isSecondaryWindow = false;
-    RenderToWindow(main_present_window, layout, false);
+    const bool headless = render_window.GetWindowInfo().type == Frontend::WindowSystemType::Headless;
+    if (!headless || IsScreenshotPending()) {
+        PrepareRendertarget();
+        RenderScreenshot();
+    }
+    if (headless) {
+        // Submit guest GPU work below even when no display pixels were requested.
+        Core::PerfStats::game_frames_updated = false;
+    } else {
+        RenderToWindow(main_present_window, render_window.GetFramebufferLayout(), false);
+    }
 #ifndef ANDROID
     if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
         ASSERT(secondary_window);

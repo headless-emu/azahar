@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include "common/polyfill_thread.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
@@ -60,11 +61,12 @@ public:
     }
 
     u32 ImageCount() const noexcept {
-        return swapchain.GetImageCount();
+        return swapchain ? swapchain->GetImageCount() : 0;
     }
 
     vk::Format GetSurfaceFormat() const noexcept {
-        return swapchain.GetSurfaceFormat().format;
+        // Offscreen captures use the same byte order as the screenshot API.
+        return swapchain ? swapchain->GetSurfaceFormat().format : vk::Format::eB8G8R8A8Unorm;
     }
 
 private:
@@ -81,7 +83,7 @@ private:
     bool low_refresh_rate;
     vk::SurfaceKHR surface;
     vk::SurfaceKHR next_surface{};
-    Swapchain swapchain;
+    std::optional<Swapchain> swapchain;
     vk::CommandPool command_pool;
     vk::Queue graphics_queue;
     vk::RenderPass present_renderpass;
@@ -97,7 +99,7 @@ private:
     std::mutex free_mutex;
     std::jthread present_thread;
     bool vsync_enabled{};
-    bool blit_supported;
+    bool blit_supported{};
     bool use_present_thread{true};
     void* last_render_surface{};
 };
