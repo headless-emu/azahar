@@ -3,13 +3,14 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <iostream>
+#include <string_view>
 
 #include "citra_cli/citra_cli.h"
 #include "common/detached_tasks.h"
 #include "common/scope_exit.h"
 
-#if !defined(ENABLE_QT)
-#error "citra_meta is somehow building with no frontend. This should be impossible!"
+#ifdef ENABLE_HEADLESS
+#include "citra_meta/headless.h"
 #endif
 
 #ifdef ENABLE_QT
@@ -34,14 +35,16 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include <windows.h>
 #endif
 
-static bool CheckAndReportSSE42() {
+static bool CheckAndReportSSE42([[maybe_unused]] bool headless) {
     const auto& caps = Common::GetCPUCaps();
     if (!caps.sse4_2) {
         const std::string error_msg =
             "This application requires a CPU with SSE4.2 support or higher.\nTo run on unsupported "
             "systems, recompile the application with the ENABLE_SSE42 option disabled.";
-#ifdef _WIN32
-        MessageBoxA(nullptr, error_msg.c_str(), "Incompatible CPU", MB_OK | MB_ICONERROR);
+#if defined(_WIN32) && defined(ENABLE_QT)
+        if (!headless) {
+            MessageBoxA(nullptr, error_msg.c_str(), "Incompatible CPU", MB_OK | MB_ICONERROR);
+        }
 #endif
         std::cerr << "Error: " << error_msg << std::endl;
         return false;
@@ -54,9 +57,25 @@ int main(int argc, char* argv[]) {
     Common::DetachedTasks detached_tasks;
     SCOPE_EXIT({ detached_tasks.WaitForAllTasks(); });
 
+    [[maybe_unused]] bool headless = false;
+#ifdef ENABLE_HEADLESS
+    for (int i = 1; i < argc && std::string_view{argv[i]} != "--"; ++i) {
+        if (std::string_view{argv[i]} == "--headless") {
+            headless = true;
+            break;
+        }
+    }
+#endif
+
 #if CITRA_HAS_SSE42
-    if (!CheckAndReportSSE42()) {
+    if (!CheckAndReportSSE42(headless)) {
         return 1;
+    }
+#endif
+
+#ifdef ENABLE_HEADLESS
+    if (headless) {
+        return LaunchHeadless(argc, argv);
     }
 #endif
 
@@ -79,5 +98,7 @@ int main(int argc, char* argv[]) {
 
 #if ENABLE_QT
     return LaunchQtFrontend(argc, argv);
+#elif defined(ENABLE_HEADLESS)
+    return LaunchHeadless(argc, argv);
 #endif
 }

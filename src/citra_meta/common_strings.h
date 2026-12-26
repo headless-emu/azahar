@@ -16,6 +16,9 @@ constexpr char help_string[] =
     "-f, --fullscreen            Start in fullscreen mode\n"
     "-g, --gdbport [port]        Enable gdb stub on the given port\n"
     "-h, --help                  Display this help and exit\n"
+#ifdef ENABLE_HEADLESS
+    "    --headless              Run without a display (see --headless --help)\n"
+#endif
     "-i, --install [path]        Install a CIA file at the given path\n"
     "-p, --movie-play [path]     Play a TAS movie located at the given path\n"
     "-r, --movie-record [path]   Record a TAS movie to the given file path\n"

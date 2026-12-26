@@ -50,7 +50,7 @@ if (APPLE)
     endif()
 endif()
 
-if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND MINGW)
+if(ENABLE_QT AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND MINGW)
     # TODO: Do this for all executables, not just citra_meta
     # TODO: Don't hardcode MXE directory?
     set(dllwalker_command "${CMAKE_SOURCE_DIR}/externals/dllwalker/dllwalker.rb"
@@ -85,7 +85,12 @@ if (ENABLE_QT AND ENABLE_DISCORD_RPC)
     target_link_libraries(citra_meta PRIVATE discord-rpc)
 endif()
 
-if(WIN32)
+if (ENABLE_HEADLESS)
+    target_sources(citra_meta PRIVATE headless.cpp headless.h)
+    target_link_libraries(citra_meta PRIVATE citra_core ${PLATFORM_LIBRARIES} Threads::Threads)
+endif()
+
+if(WIN32 AND ENABLE_QT)
     # compile as a win32 gui application instead of a console application
     if(MSVC)
         set_target_properties(citra_meta PROPERTIES LINK_FLAGS_RELEASE "/SUBSYSTEM:WINDOWS")

@@ -13,10 +13,10 @@ namespace Core::RPC {
 
 class UDPServer::Impl {
 public:
-    explicit Impl(std::function<void(std::unique_ptr<Packet>)> new_request_callback)
-        // Use a random high port
-        // TODO: Make configurable or increment port number on failure
-        : socket(io_context, boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(), 45987)),
+    Impl(std::function<void(std::unique_ptr<Packet>)> new_request_callback, bool loopback_only)
+        : socket(io_context, {loopback_only ? boost::asio::ip::address_v4::loopback()
+                                            : boost::asio::ip::address_v4::any(),
+                              45987}),
           new_request_callback(std::move(new_request_callback)) {
 
         EnsureBufferSize<boost::asio::socket_base::send_buffer_size>(MAX_PACKET_SIZE * 2);
@@ -105,8 +105,9 @@ private:
     std::function<void(std::unique_ptr<Packet>)> new_request_callback;
 };
 
-UDPServer::UDPServer(std::function<void(std::unique_ptr<Packet>)> new_request_callback)
-    : impl(std::make_unique<Impl>(new_request_callback)) {}
+UDPServer::UDPServer(std::function<void(std::unique_ptr<Packet>)> new_request_callback,
+                     bool loopback_only)
+    : impl(std::make_unique<Impl>(std::move(new_request_callback), loopback_only)) {}
 
 UDPServer::~UDPServer() = default;
 

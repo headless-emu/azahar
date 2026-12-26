@@ -31,6 +31,7 @@
 #include "core/core_timing.h"
 #include "core/dumping/backend.h"
 #include "core/file_sys/ncch_container.h"
+#include "core/frontend/emu_window.h"
 #include "core/frontend/image_interface.h"
 #ifdef ENABLE_GDBSTUB
 #include "core/gdbstub/gdbstub.h"
@@ -721,7 +722,9 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
 #ifdef ENABLE_SCRIPTING
     // Started last and stopped first in Shutdown, so requests never see a partially built system
     if (Settings::values.enable_rpc_server.GetValue()) {
-        rpc_server = std::make_unique<RPC::Server>(*this);
+        const bool loopback_only =
+            emu_window.GetWindowInfo().type == Frontend::WindowSystemType::Headless;
+        rpc_server = std::make_unique<RPC::Server>(*this, loopback_only);
     }
 #endif
 

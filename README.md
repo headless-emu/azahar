@@ -14,6 +14,8 @@ The project continues the legacy of **Citra** and is actively developed by a com
 
 *Azahar is not affiliated with or endorsed by Nintendo.*
 
+This fork supports [headless emulation and scripting](HEADLESS.md) with `--headless`.
+
 # Installation
 
 ### Windows

@@ -171,6 +171,9 @@ else()
     endif()
 endif()
 
+if(ENABLE_HEADLESS)
+    add_compile_definitions(ENABLE_HEADLESS)
+endif()
 if(ENABLE_SOFTWARE_RENDERER)
     add_compile_definitions(ENABLE_SOFTWARE_RENDERER)
 endif()
@@ -211,7 +214,7 @@ if (ENABLE_QT)
     add_subdirectory(citra_qt)
 endif()
 
-if (ENABLE_QT) # Or any other hypothetical future frontends
+if (ENABLE_QT OR ENABLE_HEADLESS)
     add_subdirectory(citra_cli)
     add_subdirectory(citra_meta)
 endif()

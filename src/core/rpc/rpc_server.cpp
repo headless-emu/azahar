@@ -11,6 +11,7 @@
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/frontend/emu_window.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/hle/kernel/process.h"
 #include "core/hle/service/hid/hid.h"
@@ -175,11 +176,13 @@ void RPCServer::HandleTakeScreenshot(std::unique_ptr<Packet> packet, u32 res_sca
     if (True(flags & ~valid_flags) || res_scale > MAX_SCREENSHOT_RES_SCALE) {
         return fail(ScreenshotResult::InvalidArgument);
     }
-    if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Software) {
+    auto& renderer = system.GPU().Renderer();
+    if (renderer.GetRendererID() == VideoCore::RendererID::Software &&
+        (renderer.GetRenderWindow().GetWindowInfo().type != Frontend::WindowSystemType::Headless ||
+         True(flags & ScreenshotFlags::SecondaryWindow))) {
         return fail(ScreenshotResult::Unsupported);
     }
 
-    auto& renderer = system.GPU().Renderer();
     {
         std::scoped_lock lock{screenshot_mutex};
         if (screenshot_in_progress || renderer.IsScreenshotPending()) {

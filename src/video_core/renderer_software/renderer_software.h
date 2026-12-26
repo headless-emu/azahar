@@ -41,6 +41,7 @@ public:
     void TryPresent(int timeout_ms, bool is_secondary) override {}
 
 private:
+    void CaptureScreenshot();
     void PrepareRenderTarget();
     void LoadFBToScreenInfo(int i, const Pica::ColorFill& color_fill);
 

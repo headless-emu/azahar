@@ -13,7 +13,7 @@ class Packet;
 
 class UDPServer {
 public:
-    explicit UDPServer(std::function<void(std::unique_ptr<Packet>)> new_request_callback);
+    UDPServer(std::function<void(std::unique_ptr<Packet>)> new_request_callback, bool loopback_only);
     ~UDPServer();
 
 private:
