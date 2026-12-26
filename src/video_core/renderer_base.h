@@ -55,6 +55,9 @@ public:
     /// Finalize rendering the guest frame and draw into the presentation texture
     virtual void SwapBuffers() = 0;
 
+    /// Fulfill a pending headless capture without swapping or advancing the guest.
+    virtual void CaptureHeadlessScreenshot() {}
+
     /// Draws the latest frame to the window waiting timeout_ms for a frame to arrive (Renderer
     /// specific implementation)
     virtual void TryPresent(int timeout_ms, bool is_secondary) = 0;

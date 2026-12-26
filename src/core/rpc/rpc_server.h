@@ -66,6 +66,8 @@ private:
 
 private:
     Core::System& system;
+    // Hold the reply until the last requested display frame has finished.
+    std::unique_ptr<Packet> pending_step;
     u32 core_work_id = 0;
     u32 selected_pid = 0xFFFFFFFF;
     Common::SPSCQueue<std::unique_ptr<Packet>, true> request_queue;

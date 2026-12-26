@@ -25,11 +25,15 @@ void RendererSoftware::SwapBuffers() {
     if (render_window.GetWindowInfo().type != Frontend::WindowSystemType::Headless) {
         PrepareRenderTarget();
     } else if (IsScreenshotPending()) {
-        PrepareRenderTarget();
-        CaptureScreenshot();
+        CaptureHeadlessScreenshot();
     }
     system.perf_stats->EndSwap();
     EndFrame();
+}
+
+void RendererSoftware::CaptureHeadlessScreenshot() {
+    PrepareRenderTarget();
+    CaptureScreenshot();
 }
 
 void RendererSoftware::CaptureScreenshot() {

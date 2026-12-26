@@ -19,6 +19,12 @@ Server::Server(Core::System& system_, bool loopback_only) : rpc_server{system_} 
         udp_server = std::make_unique<UDPServer>(callback, loopback_only);
     } catch (...) {
         LOG_ERROR(RPC_Server, "Error starting UDP server");
+#ifdef ENABLE_SCRIPTING_SYNC
+        if (system_.rpc_frames) {
+            // A paused frontend cannot make progress without a working command channel.
+            throw;
+        }
+#endif
     }
 }
 

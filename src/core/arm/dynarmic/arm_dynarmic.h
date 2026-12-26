@@ -18,6 +18,9 @@ class MemorySystem;
 
 namespace Core {
 
+namespace RPC {
+class Debugger;
+}
 class DynarmicUserCallbacks;
 class DynarmicExclusiveMonitor;
 class ExclusiveMonitor;
@@ -32,6 +35,9 @@ public:
 
     void Run() override;
     void Step() override;
+#ifdef ENABLE_SCRIPTING_SYNC
+    void RunWatched(RPC::Debugger& debugger, bool single);
+#endif
 
     void SetPC(u32 pc) override;
     u32 GetPC() const override;

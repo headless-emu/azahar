@@ -48,6 +48,9 @@ constexpr std::string_view usage =
     "  --user-dir PATH  Use a separate data directory for saves, NAND and logs\n"
 #ifdef ENABLE_SCRIPTING
     "  --rpc            Enable Azahar's scripting server (UDP 127.0.0.1:45987)\n"
+#ifdef ENABLE_SCRIPTING_SYNC
+    "  --start-paused   Wait at frame zero for RPC steps (requires --rpc, no --frames)\n"
+#endif
 #endif
     "  -h, --help       Display this help and exit\n"
     "Press Ctrl+C to stop.\n";
@@ -60,7 +63,7 @@ void Interrupt(int) {
 
 class HeadlessWindow final : public Frontend::EmuWindow {
 public:
-    HeadlessWindow() {
+    explicit HeadlessWindow(u64& frames_) : frames{frames_} {
         UpdateCurrentFramebufferLayout(Core::kScreenTopWidth,
                                        Core::kScreenTopHeight + Core::kScreenBottomHeight);
     }
@@ -70,7 +73,7 @@ public:
         ++frames;
     }
 
-    u64 frames = 0;
+    u64& frames;
 };
 
 int Run(const std::string& path, u64 frame_limit) {
@@ -93,8 +96,13 @@ int Run(const std::string& path, u64 frame_limit) {
         Settings::values.lle_modules.emplace(module.name, false);
     }
 
-    HeadlessWindow window;
     auto& system = Core::System::GetInstance();
+    u64 frames = 0;
+#ifdef ENABLE_SCRIPTING_SYNC
+    HeadlessWindow window{system.rpc_frames ? system.rpc_frames->completed : frames};
+#else
+    HeadlessWindow window{frames};
+#endif
     Frontend::RegisterDefaultApplets(system);
     system.RegisterCoreLoopThreadId();
     system.ApplySettings();
@@ -164,6 +172,9 @@ int LaunchHeadless(int argc, char* argv[]) {
     auto graphics_api = Settings::GraphicsAPI::Software;
 #endif
     u64 frame_limit = 0;
+#ifdef ENABLE_SCRIPTING_SYNC
+    bool start_paused = false;
+#endif
     std::string path;
     std::string user_dir;
     bool positional = false;
@@ -224,6 +235,10 @@ int LaunchHeadless(int argc, char* argv[]) {
 #ifdef ENABLE_SCRIPTING
         } else if (arg == "--rpc") {
             Settings::values.enable_rpc_server.SetValue(true);
+#ifdef ENABLE_SCRIPTING_SYNC
+        } else if (arg == "--start-paused") {
+            start_paused = true;
+#endif
 #endif
         } else {
             std::cerr << "Unsupported headless option " << arg << '\n' << usage;
@@ -235,6 +250,16 @@ int LaunchHeadless(int argc, char* argv[]) {
         std::cerr << usage;
         return 2;
     }
+#ifdef ENABLE_SCRIPTING_SYNC
+    if (start_paused) {
+        if (!Settings::values.enable_rpc_server.GetValue() || frame_limit != 0) {
+            std::cerr << "--start-paused requires --rpc and cannot be used with --frames\n";
+            return 2;
+        }
+        Settings::values.frame_limit.SetValue(0);
+        Core::System::GetInstance().rpc_frames.emplace();
+    }
+#endif
     if (!user_dir.empty()) {
         if (!FileUtil::CreateFullPath(user_dir) || !FileUtil::IsDirectory(user_dir)) {
             std::cerr << "Cannot use data directory " << user_dir << '\n';

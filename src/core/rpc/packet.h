@@ -25,6 +25,8 @@ enum class PacketType : u32 {
     SaveState = 9,
     LoadState = 10,
     SetInput = 11,
+    StepFrames = 12, ///< u32 count (0 queries), u32 reserved. Returns u64 completed frames.
+    Debug = 13,      ///< Five u32s: operation and four arguments. See debugger.h.
 };
 
 namespace FreeCamFlags {

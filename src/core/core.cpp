@@ -58,6 +58,7 @@
 #include "core/movie.h"
 #include "core/savestate.h"
 #ifdef ENABLE_SCRIPTING
+#include "core/rpc/debugger.h"
 #include "core/rpc/server.h"
 #endif
 #include "network/network.h"
@@ -247,6 +248,41 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         return ResultStatus::ErrorSavestate;
     }
 
+#ifdef ENABLE_SCRIPTING_SYNC
+    // Keep servicing RPC and save/load signals at a CPU slice boundary. In particular,
+    // don't block inside the renderer, which would prevent a state load from replacing it.
+    if (rpc_frames && rpc_frames->completed >= rpc_frames->target) {
+        pending_work_event.WaitUntil(std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds(20));
+        return ResultStatus::Success;
+    }
+#endif
+
+    const auto execute = [&](ARM_Interface& cpu, Kernel::Thread* thread) {
+#ifdef ENABLE_SCRIPTING_SYNC
+        if (rpc_frames && rpc_frames->debugger && rpc_frames->debugger->Active()) {
+            auto& debugger = *rpc_frames->debugger;
+            const bool stopped = debugger.Execute(cpu);
+            debugger.resume_slice =
+                stopped && !curr_core_reschedule_pending && cpu.GetTimer().GetDowncount() > 0;
+            return stopped;
+        }
+#endif
+        ExecuteCore(cpu, thread, tight_loop);
+        return false;
+    };
+
+#ifdef ENABLE_SCRIPTING_SYNC
+    // A debugger stop is not a guest context switch. Continue the interrupted slice
+    // before rescheduling, otherwise a stop between LDREX and STREX loses the reservation.
+    if (rpc_frames && rpc_frames->debugger &&
+        std::exchange(rpc_frames->debugger->resume_slice, false)) {
+        execute(*running_core, kernel->GetCurrentThreadManager().GetCurrentThread());
+        Reschedule();
+        return status;
+    }
+#endif
+
     // All cores should have executed the same amount of ticks. If this is not the case an event was
     // scheduled with a cycles_into_future smaller then the current downcount.
     // So we have to get those cores to the same global time first
@@ -287,7 +323,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
             current_core_to_execute->GetTimer().Idle();
             PrepareReschedule();
         } else {
-            ExecuteCore(*current_core_to_execute, thread, tight_loop);
+            execute(*current_core_to_execute, thread);
         }
         Reschedule();
     } else {
@@ -320,7 +356,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
             } else {
                 // In the rare case the break flag is set (due to exception thrown)
                 // there is probably no need to adjust the timer accordingly.
-                ExecuteCore(*cpu_core, thread, tight_loop);
+                if (execute(*cpu_core, thread)) {
+                    Reschedule();
+                    return status;
+                }
             }
             max_slice = cpu_core->GetTimer().GetTicks() - start_ticks;
             Reschedule();

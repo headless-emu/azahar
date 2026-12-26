@@ -2,12 +2,14 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <csignal>
 #include <cstring>
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/optimization_flags.h>
 #include "common/assert.h"
 #include "common/microprofile.h"
+#include "common/scope_exit.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_cp15.h"
 #include "core/arm/dynarmic/arm_exclusive_monitor.h"
@@ -15,6 +17,11 @@
 #include "core/arm/exception_handler.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#ifdef ENABLE_SCRIPTING_SYNC
+#include <dynarmic/frontend/A32/a32_ir_emitter.h>
+#include <dynarmic/frontend/A32/translate/a32_translate.h>
+#include "core/rpc/debugger.h"
+#endif
 #ifdef ENABLE_GDBSTUB
 #include "core/gdbstub/gdbstub.h"
 #endif
@@ -37,47 +44,177 @@ public:
         : parent(parent), svc_context(parent.system), memory(parent.memory) {}
     ~DynarmicUserCallbacks() = default;
 
+#ifdef ENABLE_SCRIPTING_SYNC
+    // Instruction fetches use MemoryReadCode. Debugger and HLE reads bypass this object.
+    RPC::Debugger* watcher = nullptr;
+    // Only scan IR emitted since the previous instruction boundary. The
+    // translator appends to the block until it encounters a data transfer.
+    struct WatchTranslation {
+        const Dynarmic::IR::Inst* last_checked = nullptr;
+
+        bool HasTransfer(const Dynarmic::IR::Block& block) {
+            for (auto it = block.rbegin(); it != block.rend() && &*it != last_checked; ++it) {
+                if (it->IsMemoryReadOrWrite()) {
+                    return true;
+                }
+            }
+            last_checked = block.empty() ? nullptr : &block.back();
+            return false;
+        }
+    };
+    WatchTranslation* translating_watch = nullptr;
+    Dynarmic::A32::TranslationOptions watch_options{};
+
+    void TranslateWatchedBlock(Dynarmic::A32::IREmitter& ir) {
+        namespace A32 = Dynarmic::A32;
+        namespace IR = Dynarmic::IR;
+        // Translate once with the normal decoder. The nested pre-read hook below
+        // ends the block after the first instruction containing a data transfer.
+        // This also lets us handle instructions that supply their own terminal.
+        WatchTranslation translation;
+        translating_watch = &translation;
+        SCOPE_EXIT({ translating_watch = nullptr; });
+        ir.block = A32::Translate(ir.current_location, this, watch_options);
+        ir.current_location = A32::LocationDescriptor{ir.block.EndLocation()};
+        const auto transfer = std::find_if(ir.block.begin(), ir.block.end(), [](const auto& inst) {
+            return inst.IsMemoryReadOrWrite();
+        });
+        if (transfer == ir.block.end()) {
+            return;
+        }
+
+        // Dynarmic embeds the source location in each memory IR operation. Materialize
+        // that PC before the first transfer so even a load into PC reports its origin.
+        const A32::LocationDescriptor source{IR::LocationDescriptor{transfer->GetArg(0).GetU64()}};
+        ir.SetInsertionPointBefore(transfer);
+        ir.BranchWritePC(ir.Imm32(source.PC()));
+        ir.SetInsertionPointBefore(ir.block.end());
+
+        auto terminal = ir.block.GetTerminal();
+        if (boost::get<IR::Term::LinkBlock>(&terminal) ||
+            boost::get<IR::Term::LinkBlockFast>(&terminal)) {
+            // A halt bypasses the usual block link. Commit its fall-through PC and
+            // Thumb IT state explicitly. Dynamic branches already wrote their target.
+            ir.UpdateUpperLocationDescriptor();
+            ir.BranchWritePC(ir.Imm32(ir.current_location.PC()));
+        }
+        ir.block.ReplaceTerminal(IR::Term::CheckHalt{std::move(terminal)});
+    }
+
+    void StopWatching() {
+        if (watcher) {
+            watcher->SetWatchPages(false);
+            watcher = nullptr;
+        }
+    }
+
+    bool PreCodeReadHook(bool thumb, VAddr pc, Dynarmic::A32::IREmitter& ir) override {
+        const auto& frames = parent.system.rpc_frames;
+        if (!frames || !frames->debugger || ir.current_location.SingleStepping()) {
+            return true;
+        }
+        if (translating_watch) {
+            if (translating_watch->HasTransfer(ir.block)) {
+                ir.SetTerm(Dynarmic::IR::Term::LinkBlock{ir.current_location});
+                return false;
+            }
+        } else if (frames->debugger->HasWatchpoints()) {
+            TranslateWatchedBlock(ir);
+            return false;
+        }
+        if (!frames->debugger->HasBreakpoint(parent.GetID(), pc)) {
+            return true;
+        }
+        // End the translated block before the instruction, without patching guest memory.
+        // Single-step translations still contain the real instruction for resume.
+        ir.UpdateUpperLocationDescriptor();
+        ir.BranchWritePC(ir.Imm32(pc));
+        ir.ExceptionRaised(Dynarmic::A32::Exception::Breakpoint);
+        ir.SetTerm(Dynarmic::IR::Term::CheckHalt{Dynarmic::IR::Term::ReturnToDispatch{}});
+        ir.current_location = ir.current_location.AdvancePC(thumb ? 2 : 4);
+        return false;
+    }
+#endif
+
     std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
         return memory.Read32OrNullopt(vaddr);
     }
 
+    template <typename T>
+    T ReadData(VAddr addr, T value) {
+#ifdef ENABLE_SCRIPTING_SYNC
+        if (watcher) {
+            watcher->OnAccess(RPC::Debugger::Read, addr, sizeof(T), value);
+        }
+#endif
+        return value;
+    }
+
+    template <typename T>
+    void BeforeWrite(VAddr addr, T value) {
+#ifdef ENABLE_SCRIPTING_SYNC
+        if (watcher) {
+            watcher->OnAccess(RPC::Debugger::Write, addr, sizeof(T), value);
+        }
+#endif
+    }
+
+    template <typename T>
+    bool ExclusiveResult(VAddr addr, T value, T expected, bool success) {
+#ifdef ENABLE_SCRIPTING_SYNC
+        if (success && watcher) {
+            watcher->OnAccess(RPC::Debugger::Write, addr, sizeof(T), value,
+                              expected, true);
+        }
+#endif
+        return success;
+    }
+
     std::uint8_t MemoryRead8(VAddr vaddr) override {
-        return memory.Read8(vaddr);
+        return ReadData(vaddr, memory.Read8(vaddr));
     }
     std::uint16_t MemoryRead16(VAddr vaddr) override {
-        return memory.Read16(vaddr);
+        return ReadData(vaddr, memory.Read16(vaddr));
     }
     std::uint32_t MemoryRead32(VAddr vaddr) override {
-        return memory.Read32(vaddr);
+        return ReadData(vaddr, memory.Read32(vaddr));
     }
     std::uint64_t MemoryRead64(VAddr vaddr) override {
-        return memory.Read64(vaddr);
+        return ReadData(vaddr, memory.Read64(vaddr));
     }
 
     void MemoryWrite8(VAddr vaddr, std::uint8_t value) override {
+        BeforeWrite(vaddr, value);
         memory.Write8(vaddr, value);
     }
     void MemoryWrite16(VAddr vaddr, std::uint16_t value) override {
+        BeforeWrite(vaddr, value);
         memory.Write16(vaddr, value);
     }
     void MemoryWrite32(VAddr vaddr, std::uint32_t value) override {
+        BeforeWrite(vaddr, value);
         memory.Write32(vaddr, value);
     }
     void MemoryWrite64(VAddr vaddr, std::uint64_t value) override {
+        BeforeWrite(vaddr, value);
         memory.Write64(vaddr, value);
     }
 
     bool MemoryWriteExclusive8(u32 vaddr, u8 value, u8 expected) override {
-        return memory.WriteExclusive8(vaddr, value, expected);
+        return ExclusiveResult(vaddr, value, expected,
+                               memory.WriteExclusive8(vaddr, value, expected));
     }
     bool MemoryWriteExclusive16(u32 vaddr, u16 value, u16 expected) override {
-        return memory.WriteExclusive16(vaddr, value, expected);
+        return ExclusiveResult(vaddr, value, expected,
+                               memory.WriteExclusive16(vaddr, value, expected));
     }
     bool MemoryWriteExclusive32(u32 vaddr, u32 value, u32 expected) override {
-        return memory.WriteExclusive32(vaddr, value, expected);
+        return ExclusiveResult(vaddr, value, expected,
+                               memory.WriteExclusive32(vaddr, value, expected));
     }
     bool MemoryWriteExclusive64(u32 vaddr, u64 value, u64 expected) override {
-        return memory.WriteExclusive64(vaddr, value, expected);
+        return ExclusiveResult(vaddr, value, expected,
+                               memory.WriteExclusive64(vaddr, value, expected));
     }
 
     void InterpreterFallback(VAddr pc, std::size_t num_instructions) override {
@@ -87,6 +224,14 @@ public:
     }
 
     void CallSVC(std::uint32_t swi) override {
+#ifdef ENABLE_SCRIPTING_SYNC
+        // A service can remap memory or switch processes. Return to the scheduler
+        // before executing more guest code so the right watch pages are rearmed.
+        if (watcher) {
+            StopWatching();
+            parent.PrepareReschedule();
+        }
+#endif
         svc_context.CallSVC(swi);
     }
 
@@ -98,6 +243,14 @@ public:
         case Dynarmic::A32::Exception::NoExecuteFault:
             break;
         case Dynarmic::A32::Exception::Breakpoint:
+#ifdef ENABLE_SCRIPTING_SYNC
+            if (const auto& frames = parent.system.rpc_frames;
+                frames && frames->debugger && frames->debugger->HasBreakpoint(parent.GetID(), pc)) {
+                parent.SetPC(pc);
+                parent.PrepareReschedule();
+                return;
+            }
+#endif
 #ifdef ENABLE_GDBSTUB
             if (GDBStub::IsConnected()) {
                 parent.SetPC(pc);
@@ -198,6 +351,19 @@ void ARM_Dynarmic::Run() {
 
     jit->Run();
 }
+
+#ifdef ENABLE_SCRIPTING_SYNC
+void ARM_Dynarmic::RunWatched(RPC::Debugger& debugger, bool single) {
+    debugger.SetWatchPages(true);
+    cb->watcher = &debugger;
+    SCOPE_EXIT({ cb->StopWatching(); });
+    if (single) {
+        Step();
+    } else {
+        Run();
+    }
+}
+#endif
 
 void ARM_Dynarmic::Step() {
     if (break_flag) [[unlikely]] {
@@ -366,8 +532,19 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     if (current_page_table) {
         config.page_table = &current_page_table->GetPointerArray();
     }
+#ifdef ENABLE_SCRIPTING_SYNC
+    if (system.rpc_frames) {
+        // A load starting on the preceding page can overlap a watched page.
+        config.detect_misaligned_access_via_page_table = 16 | 32 | 64;
+        config.only_detect_misalignment_via_page_table_on_page_boundary = true;
+    }
+#endif
     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
     config.define_unpredictable_behaviour = true;
+#ifdef ENABLE_SCRIPTING_SYNC
+    cb->watch_options = {config.arch_version, config.define_unpredictable_behaviour,
+                         config.hook_hint_instructions};
+#endif
 
     // Multi-process state
     config.processor_id = GetID();

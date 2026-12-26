@@ -16,6 +16,7 @@
 #include "core/hle/kernel/process.h"
 #include "core/hle/service/hid/hid.h"
 #include "core/memory.h"
+#include "core/rpc/debugger.h"
 #include "core/rpc/packet.h"
 #include "core/rpc/rpc_server.h"
 #include "core/savestate.h"
@@ -208,6 +209,11 @@ void RPCServer::HandleTakeScreenshot(std::unique_ptr<Packet> packet, u32 res_sca
 
     renderer.RequestScreenshot(
         state->pixels.data(), [state](bool invert_y) { state->done.set_value(invert_y); }, layout);
+#ifdef ENABLE_SCRIPTING_SYNC
+    if (system.rpc_frames) {
+        renderer.CaptureHeadlessScreenshot();
+    }
+#endif
 
     // Encode the screenshot in a separate thread, to prevent stalling the emulation thread
     // or the RPC thread.
@@ -334,7 +340,17 @@ void RPCServer::HandleGetPerfStats(Packet& packet, PerfStatsMode mode) {
 
 void RPCServer::HandleSaveLoadState(Packet& packet, bool load, u32 slot) {
     u32 accepted = 0;
-    if (system.IsPoweredOn() && slot < Core::SaveStateSlotCount) {
+    bool can_save_load = system.IsPoweredOn() && slot < Core::SaveStateSlotCount;
+#ifdef ENABLE_SCRIPTING_SYNC
+    // Finishing an outstanding guest I/O operation may require more emulated time.
+    // Leave the decision to advance to the caller instead of consuming hidden frames.
+    if (can_save_load && system.rpc_frames &&
+        (system.Kernel().AreAsyncOperationsPending() ||
+         (system.rpc_frames->debugger && system.rpc_frames->debugger->Partial()))) {
+        can_save_load = false;
+    }
+#endif
+    if (can_save_load) {
         const auto signal = load ? Core::System::Signal::Load : Core::System::Signal::Save;
         accepted = system.SendSignal(signal, slot) ? 1 : 0;
     }
@@ -360,6 +376,10 @@ void RPCServer::HandleSetFreeCam(Packet& packet, u32 flags, std::span<const u8> 
 bool RPCServer::ValidatePacket(const PacketHeader& packet_header) {
     if (packet_header.version == CURRENT_VERSION) {
         switch (packet_header.packet_type) {
+        case PacketType::Debug:
+            return packet_header.packet_size == sizeof(u32) * 5;
+        case PacketType::StepFrames:
+            return packet_header.packet_size == sizeof(u32) * 2;
         case PacketType::ReadMemory:
         case PacketType::WriteMemory:
         case PacketType::ProcessList:
@@ -413,6 +433,37 @@ void RPCServer::DispatchRequest(std::unique_ptr<Packet> request_packet) {
     std::memcpy(&arg2, packet_data.data() + sizeof(arg1), sizeof(arg2));
 
     switch (request_packet->GetPacketType()) {
+#ifdef ENABLE_SCRIPTING_SYNC
+    case PacketType::Debug:
+        if (system.rpc_frames) {
+            auto& debugger = system.rpc_frames->debugger;
+            if (!debugger) {
+                debugger = std::make_shared<Debugger>(system);
+            }
+            if (debugger->Request(*request_packet)) {
+                pending_step = std::move(request_packet);
+            }
+            return;
+        }
+        break;
+    case PacketType::StepFrames:
+        if (system.rpc_frames && arg1 <= 60000 && arg2 == 0) {
+            if (!arg1) {
+                const auto frame = system.rpc_frames->completed;
+                std::memcpy(packet_data.data(), &frame, sizeof(frame));
+                request_packet->SetPacketDataSize(sizeof(frame));
+                request_packet->SendReply();
+                return;
+            }
+            if (system.rpc_frames->debugger) {
+                system.rpc_frames->debugger->Begin();
+            }
+            system.rpc_frames->target = system.rpc_frames->completed + arg1;
+            pending_step = std::move(request_packet);
+            return;
+        }
+        break;
+#endif
     case PacketType::ReadMemory:
         if (arg2 > 0 && arg2 <= MAX_READ_SIZE) {
             HandleReadMemory(*request_packet, arg1, arg2);
@@ -500,7 +551,27 @@ void RPCServer::HandleSingleRequest(std::unique_ptr<Packet> request_packet) {
 
 void RPCServer::ProcessCoreRequests() {
     std::unique_ptr<Packet> request_packet;
-    while (core_request_queue.Pop(request_packet)) {
+    for (;;) {
+#ifdef ENABLE_SCRIPTING_SYNC
+        // Serialize input, capture and state requests behind the entire step.
+        if (pending_step) {
+            const auto& frames = *system.rpc_frames;
+            if (frames.completed < frames.target) {
+                return;
+            }
+            if (frames.debugger) {
+                frames.debugger->Complete();
+            }
+            std::memcpy(pending_step->GetPacketData().data(), &frames.completed,
+                        sizeof(frames.completed));
+            pending_step->SetPacketDataSize(sizeof(frames.completed));
+            pending_step->SendReply();
+            pending_step.reset();
+        }
+#endif
+        if (!core_request_queue.Pop(request_packet)) {
+            return;
+        }
         DispatchRequest(std::move(request_packet));
     }
 }

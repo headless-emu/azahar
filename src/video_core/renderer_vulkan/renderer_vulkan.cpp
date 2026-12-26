@@ -1114,6 +1114,11 @@ void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
     });
 }
 
+void RendererVulkan::CaptureHeadlessScreenshot() {
+    PrepareRendertarget();
+    RenderScreenshot();
+}
+
 void RendererVulkan::SwapBuffers() {
     system.perf_stats->StartSwap();
     screenRendered = false;
@@ -1136,14 +1141,15 @@ void RendererVulkan::SwapBuffers() {
 
     isSecondaryWindow = false;
     const bool headless = render_window.GetWindowInfo().type == Frontend::WindowSystemType::Headless;
-    if (!headless || IsScreenshotPending()) {
-        PrepareRendertarget();
-        RenderScreenshot();
-    }
     if (headless) {
+        if (IsScreenshotPending()) {
+            CaptureHeadlessScreenshot();
+        }
         // Submit guest GPU work below even when no display pixels were requested.
         Core::PerfStats::game_frames_updated = false;
     } else {
+        PrepareRendertarget();
+        RenderScreenshot();
         RenderToWindow(main_present_window, render_window.GetFramebufferLayout(), false);
     }
 #ifndef ANDROID

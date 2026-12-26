@@ -525,6 +525,7 @@ if (ENABLE_SCRIPTING)
     target_compile_definitions(citra_core PUBLIC -DENABLE_SCRIPTING)
     if (ENABLE_SCRIPTING_SYNC)
         target_compile_definitions(citra_core PUBLIC -DENABLE_SCRIPTING_SYNC)
+        target_sources(citra_core PRIVATE rpc/debugger.cpp rpc/debugger.h)
     endif()
     target_sources(citra_core PRIVATE
         rpc/packet.cpp
@@ -567,6 +568,11 @@ if ("x86_64" IN_LIST ARCHITECTURE OR "arm64" IN_LIST ARCHITECTURE)
         arm/dynarmic/arm_exclusive_monitor.h
     )
     target_link_libraries(citra_core PRIVATE dynarmic)
+    if (ENABLE_SCRIPTING_SYNC)
+        # Dynarmic's IR emitter uses headers from its private mcl dependency.
+        set_property(SOURCE arm/dynarmic/arm_dynarmic.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
+            "$<TARGET_PROPERTY:merry::mcl,INTERFACE_INCLUDE_DIRECTORIES>")
+    endif()
 endif()
 
 # FastInterp's dispatch loop requires GCC/Clang computed goto; MSVC builds

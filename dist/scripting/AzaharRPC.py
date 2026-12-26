@@ -24,6 +24,23 @@ class RequestType(enum.IntEnum):
     SaveState = 9,
     LoadState = 10,
     SetInput = 11,
+    StepFrames = 12,
+    Debug = 13,
+
+
+class DebugOp(enum.IntEnum):
+    Registers = 0
+    SetRegister = 1
+    Break = 2
+    Watch = 3
+    Points = 4
+    Delete = 5
+    Clear = 6
+    Step = 7
+    Finish = 8
+    Status = 9
+    Read = 10
+    WatchInfo = 11
 
 class ScreenshotResult(enum.IntEnum):
     Success = 0,
@@ -57,8 +74,7 @@ class AzaharRPC:
         """
         UDP may drop packets, and a lost request or reply would block forever.
         When connecting over a network, pass a timeout (in seconds) and requests are
-        resent up to retries times.
-        Every request except taking a screenshot is safe to resend.
+        resent up to retries times. Screenshot and frame advance requests are never resent.
         """
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.timeout = timeout
@@ -208,7 +224,7 @@ class AzaharRPC:
 
     def screenshot(self, res_scale=0, secondary_window=False):
         """
-        Captures the next rendered frame and returns it as a PNG.
+        Captures the current frame in stepped mode, otherwise the next frame, as a PNG.
         res_scale == 0 uses the current internal resolution.
         Raises RuntimeError on error.
 
@@ -293,6 +309,159 @@ class AzaharRPC:
         be retried.
         """
         return self._save_load_state(RequestType.LoadState, slot)
+
+    def _step_frames(self, count, timeout=None):
+        reply = self._request(RequestType.StepFrames, struct.pack("<II", count, 0),
+                              timeout=timeout, resend=False)
+        if len(reply) != 8:
+            raise RuntimeError("Frame stepping requires --headless --rpc --start-paused")
+        return struct.unpack("<Q", reply)[0]
+
+    def get_frame(self):
+        """Return the session display frame count, which does not rewind on a state load."""
+        return self._step_frames(0)
+
+    def advance_frames(self, count=1, timeout=None):
+        """Run count display frames with the current input and return the new paused count.
+
+        A debugger point can stop the run early. Check debug_status() for the reason.
+        Use --headless --rpc --start-paused. Set timeout in seconds for long runs.
+        On timeout, query get_frame() before deciding whether to advance again.
+        """
+        if not isinstance(count, int) or not 1 <= count <= 60000:
+            raise ValueError("Expected 1..60000 frames")
+        return self._step_frames(count, timeout)
+
+    def _debug(self, op, a=0, b=0, c=0, timeout=None, *, flags=0):
+        if any(not isinstance(x, int) or not 0 <= x <= 0xffffffff for x in (a, b, c)):
+            raise ValueError("Expected unsigned 32-bit debug arguments")
+        result = self._request(RequestType.Debug, struct.pack("<5I", op, a, b, c, flags),
+                               timeout=timeout, resend=False)
+        if not result:
+            raise ValueError(f"{op.name} rejected. Check stepped build, core, mapping and arguments")
+        return result
+
+    def debug_status(self):
+        """For a watch, pc identifies the accessing instruction and next_pc is the resume PC."""
+        fields = ("reason", "core", "pc", "id", "old", "new", "executed", "partial", "cores")
+        status = dict(zip(fields, struct.unpack("<9I", self._debug(DebugOp.Status))))
+        status["reason"] = ("frame", "break", "watch", "step", "limit", "unmapped")[status["reason"]]
+        status["partial"] = bool(status["partial"])
+        if status["reason"] == "watch":
+            info = self._debug(DebugOp.WatchInfo)
+            pid, tid, access, addr, size, lo, hi, thumb, opcode, resume = struct.unpack("<10I", info)
+            mode = "thumb" if thumb else "arm"
+            length = 2 if thumb and (opcode & 0xf800) < 0xe800 else 4
+            raw = opcode.to_bytes(4, "little")[:length]
+            status.update(pid=pid, tid=tid, access={1: "read", 2: "write"}[access],
+                          address=addr, size=size, value=lo | (hi << 32), next_pc=resume,
+                          mode=mode, opcode=raw.hex(" "), instruction=None)
+            try:
+                lines = self._decode(raw, status["pc"], mode, 1)
+            except ImportError:
+                lines = []
+            if lines:
+                status["instruction"] = (lines[0]["mnemonic"] + " " + lines[0]["operands"]).strip()
+        return status
+
+    def get_registers(self, core=0):
+        """Inspect the current ARM11 context. Idle cores can contain stale registers."""
+        values = struct.unpack("<20I", self._debug(DebugOp.Registers, core))
+        regs = {f"r{i}": v for i, v in enumerate(values[3:19])}
+        regs.update(pid=values[0], tid=values[1], state=("idle", "running", "ready")[values[2]],
+                    cpsr=values[19], pc=values[18], sp=values[16], lr=values[17])
+        return regs
+
+    def set_register(self, core, index, value):
+        """Write r0 through r14 on a running core or its ready boot thread."""
+        self._debug(DebugOp.SetRegister, core, index, value)
+
+    def add_breakpoint(self, core, address):
+        """Stop before a PC on one core. Supply an even address for Thumb."""
+        return struct.unpack("<I", self._debug(DebugOp.Break, core, address))[0]
+
+    def add_watchpoint(self, address, size=4, pid=None, access="rw"):
+        """Stop after the first overlapping ARM11 data access (read, write, or rw)."""
+        mask = {"r": 1, "read": 1, "w": 2, "write": 2, "rw": 3}.get(access.lower())
+        if mask is None:
+            raise ValueError("Watch access must be read, write or rw")
+        data = self._debug(DebugOp.Watch, self._debug_pid(pid), address, size, flags=mask)
+        return struct.unpack("<I", data)[0]
+
+    def debug_points(self):
+        data = self._debug(DebugOp.Points)
+        count, = struct.unpack_from("<I", data)
+        points = []
+        for i in range(count):
+            key, addr, owner, size, value = struct.unpack_from("<5I", data, 4 + 20*i)
+            point = dict(id=key, address=addr, kind="watch" if size else "break")
+            if size:
+                point.update(pid=owner, size=size, access={1: "read", 2: "write", 3: "rw"}[value])
+            else:
+                point.update(core=owner)
+            points.append(point)
+        return points
+
+    def remove_point(self, point_id):
+        return bool(struct.unpack("<I", self._debug(DebugOp.Delete, point_id))[0])
+
+    def clear_points(self):
+        return struct.unpack("<I", self._debug(DebugOp.Clear))[0]
+
+    def step_instructions(self, core=0, count=1, timeout=None):
+        """Step up to count instructions or 60 frames. Check debug_status() for executed."""
+        data = self._debug(DebugOp.Step, core, count, timeout=timeout)
+        return struct.unpack("<Q", data)[0]
+
+    def finish_frame(self, timeout=None):
+        """Complete a partial frame ignoring points. At a frame boundary this is a no-op."""
+        return struct.unpack("<Q", self._debug(DebugOp.Finish, timeout=timeout))[0]
+
+    def _debug_pid(self, pid):
+        if pid is not None:
+            return pid
+        processes = self.process_list()
+        if len(processes) != 1:
+            raise ValueError("Specify a guest PID from process_list()")
+        return next(iter(processes))
+
+    def debug_read(self, address, size, pid=None):
+        """Read 1..256 mapped guest bytes without changing the selected RPC process."""
+        data = self._debug(DebugOp.Read, self._debug_pid(pid), address, size)
+        if len(data) != size:
+            raise ValueError("Read crosses an unmapped guest page")
+        return data
+
+    def disassemble(self, core=0, count=1, address=None, mode=None, pid=None):
+        """Decode up to 32 ARM or Thumb instructions from mapped guest code with Capstone."""
+        if not 1 <= count <= 32 or mode not in (None, "arm", "thumb"):
+            raise ValueError("Expected 1..32 instructions and arm or thumb")
+        regs = self.get_registers(core)
+        if address is None:
+            if regs["state"] == "idle":
+                raise ValueError("Idle core. Supply an explicit code address or select a running core")
+            address = regs["pc"]
+        if mode is None:
+            mode = "thumb" if regs["cpsr"] & 0x20 else "arm"
+        if address % (2 if mode == "thumb" else 4):
+            raise ValueError(f"Misaligned {mode} address")
+        if pid is None and regs["pid"]:
+            pid = regs["pid"]
+        data = self._debug(DebugOp.Read, self._debug_pid(pid), address, count * 4)
+        try:
+            lines = self._decode(data, address, mode, count)
+        except ImportError as exc:
+            raise RuntimeError("Install Python capstone for ARM and Thumb disassembly") from exc
+        if not lines:
+            raise ValueError("No complete instruction decoded at that address")
+        return lines
+
+    @staticmethod
+    def _decode(data, address, mode, count):
+        import capstone as cs
+        decoder = cs.Cs(cs.CS_ARCH_ARM, cs.CS_MODE_THUMB if mode == "thumb" else cs.CS_MODE_ARM)
+        return [dict(address=ins.address, bytes=bytes(ins.bytes), mnemonic=ins.mnemonic,
+                     operands=ins.op_str, mode=mode) for ins in decoder.disasm(data, address, count)]
 
     def set_input(self, buttons=(), home=False, power=False, touch=None, circle_pad=None):
         """

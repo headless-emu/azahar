@@ -38,6 +38,7 @@ public:
     }
 
     void SwapBuffers() override;
+    void CaptureHeadlessScreenshot() override;
     void TryPresent(int timeout_ms, bool is_secondary) override {}
 
 private:

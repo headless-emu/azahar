@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -41,6 +42,7 @@ class DspInterface;
 }
 
 namespace Core::RPC {
+class Debugger;
 class Server;
 }
 
@@ -355,6 +357,16 @@ public:
 
     std::unique_ptr<PerfStats> perf_stats;
     FrameLimiter frame_limiter;
+
+#ifdef ENABLE_SCRIPTING_SYNC
+    // Headless session counters live outside the serialized guest and survive RPC restarts.
+    struct FrameStep {
+        u64 completed = 0;
+        u64 target = 0;
+        std::shared_ptr<RPC::Debugger> debugger;
+    };
+    std::optional<FrameStep> rpc_frames;
+#endif
 
     void SetStatus(ResultStatus new_status, const char* details = nullptr) {
         status = new_status;
